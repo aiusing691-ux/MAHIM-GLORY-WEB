@@ -3239,7 +3239,7 @@ BR_MAP_ID              = 1
 ANTI_AFK_MIN_INTERVAL  = 1.8
 ANTI_AFK_MAX_INTERVAL  = 3.5
 
-MATCH_SEARCH_TIMEOUT   = 90.0
+MATCH_SEARCH_TIMEOUT   = 60.0 if os.environ.get('FAST_MODE','1') != '0' else 90.0
 MATCH_WATCHDOG_CHECK   = 15.0
 REGION_ROTATION_LIST   = ["ID", "SG", "TH", "MY", "VN", "PH"]
 REGION_ROTATE_EVERY_N  = 2
@@ -3283,15 +3283,23 @@ USER_GAME_UID           = ""         #  menu se set (option 1)
 CLAN_ID                 = ""         #  menu se clan UID
 CLAN_STATE_FILE         = "clan_state.json"
 AUTO_JOIN_CLAN          = False
-TEAM_PEER_WAIT_TIMEOUT  = 15.0
-TEAM_CREATE_WAIT        = 1.0
-TEAM_INVITE_CYCLE_WAIT  = 1.0
-TEAM_INVITE_MAX_TIME    = 45.0
-TEAM_HEARTBEAT_INTERVAL = 2.0
+# ---- FAST MATCH TIMINGS (ported from O3 values) -------------------------
+# Set env FAST_MODE=0 to go back to the old slow O2 timings.
+_FAST = os.environ.get("FAST_MODE", "1") != "0"
+TEAM_PEER_WAIT_TIMEOUT  = 10.0 if _FAST else 15.0
+TEAM_CREATE_WAIT        = 0.2  if _FAST else 1.0
+TEAM_INVITE_CYCLE_WAIT  = 0.2  if _FAST else 1.0
+TEAM_INVITE_MAX_TIME    = 30.0 if _FAST else 45.0
+TEAM_HEARTBEAT_INTERVAL = 0.8  if _FAST else 2.0
 TEAM_IDLE_ITERS_TEAM    = 340
-TEAM_MEMBER_START_DELAY = 3.0
-TEAM_FINAL_WAIT         = 1.0
-TEAM_READY_DELAY = 1.0
+TEAM_MEMBER_START_DELAY = 0.15 if _FAST else 3.0
+TEAM_FINAL_WAIT         = 0.1  if _FAST else 1.0
+TEAM_READY_DELAY        = 0.1  if _FAST else 1.0
+# hard-coded waits inside the squad loop (were 1.5 / 1.0 / 5.0 / 1.5 / 2.0)
+SQUAD_CREATE_FLOOR      = 0.3  if _FAST else 1.5
+SQUAD_READY_TO_START    = 0.3  if _FAST else 1.0
+SQUAD_RESEND_START      = 3.0  if _FAST else 5.0
+SQUAD_MEMBER_POLL       = 0.5  if _FAST else 1.5
 _accept_friend_request = True
 DEBUG_TEAM_PACKETS      = False      #  debug kam
 
@@ -6434,7 +6442,7 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
             except Exception as e:
                 print_error(f"[SQUAD] create_team error: {e}")
 
-            await asyncio.sleep(max(1.5, TEAM_CREATE_WAIT))
+            await asyncio.sleep(max(SQUAD_CREATE_FLOOR, TEAM_CREATE_WAIT))
 
             heartbeat_stop = asyncio.Event()
             async def heartbeat_loop():
@@ -6532,7 +6540,7 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                             _writer_ref["w"].write(rdy); await _writer_ref["w"].drain()
                     except Exception as e:
                         if DEBUG_TEAM_PACKETS: print_warning(f"[SQUAD] ready err: {e}")
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(SQUAD_READY_TO_START)
                     # Re-check 4/4 right before sending start_match_team
                     if await _team_member_count(ts=ts) < TEAM_SIZE:
                         continue
@@ -6557,7 +6565,7 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                         except Exception: pass
                 except Exception as e:
                     if DEBUG_TEAM_PACKETS: print_warning(f"[SQUAD] start err: {e}")
-                try: await asyncio.wait_for(asyncio.sleep(5.0), timeout=5.5)
+                try: await asyncio.wait_for(asyncio.sleep(SQUAD_RESEND_START), timeout=SQUAD_RESEND_START + 0.5)
                 except asyncio.TimeoutError: pass
         except asyncio.CancelledError: raise
         except Exception as e:
@@ -6572,7 +6580,7 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                 _am = await _get_match_count(uid_str)
                 if not is_ldr and (MAX_CONCURRENT_MATCHES <= 0 or _am < MAX_CONCURRENT_MATCHES):
                     break
-                await asyncio.sleep(1.5 if is_ldr else 2.0)
+                await asyncio.sleep(SQUAD_MEMBER_POLL if _FAST else (1.5 if is_ldr else 2.0))
             if not _team_active["flag"] or ts.get("epoch") != my_epoch: return
             my_id = current_account_data.get('account_id', uid_str) if current_account_data else uid_str
             while _team_active["flag"] and ts.get("epoch") == my_epoch:
@@ -6600,7 +6608,7 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                         except Exception as e:
                             if DEBUG_TEAM_PACKETS: print_warning(f"[SQUAD] member ready err: {e}")
                 except Exception: pass
-                try: await asyncio.wait_for(asyncio.sleep(5.0), timeout=5.5)
+                try: await asyncio.wait_for(asyncio.sleep(SQUAD_RESEND_START), timeout=SQUAD_RESEND_START + 0.5)
                 except asyncio.TimeoutError: pass
         except asyncio.CancelledError: raise
         except Exception: pass
