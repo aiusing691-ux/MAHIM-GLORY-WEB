@@ -5390,32 +5390,62 @@ async def api_stats(request):
                 "weekly_glory": 0,
                 "initial_total_glory": 0,
                 "initial_weekly_glory": 0,
+                "weekly_baseline_locked": False,
                 "total_gained": 0,
                 "weekly_gained": 0,
                 "history": [],
+                "sync_ok": False,
+                "updated_at": 0,
             }
         else:
-            init_t = int(ch.get("initial_total_glory", latest.get("total_glory", 0)) or 0)
-            init_w = int(ch.get("initial_weekly_glory", latest.get("weekly_glory", 0)) or 0)
             cur_t = int(latest.get("total_glory", 0) or 0)
             cur_w = int(latest.get("weekly_glory", 0) or 0)
+            init_t = int(ch.get("initial_total_glory") or cur_t or 0)
+            init_w = _resolve_weekly_baseline(ch, cur_t, cur_w)
+            locked_w = bool(ch.get("weekly_baseline_locked"))
             latest["initial_total_glory"] = init_t
             latest["initial_weekly_glory"] = init_w
-            latest["total_gained"] = max(0, cur_t - init_t)
-            latest["weekly_gained"] = max(0, cur_w - init_w)
+            latest["weekly_baseline_locked"] = locked_w
+            latest["total_gained"] = max(0, cur_t - init_t) if init_t > 0 else 0
+            latest["weekly_gained"] = max(0, cur_w - init_w) if (locked_w or init_w > 0 or (init_t > 0 and cur_t >= init_t)) else 0
             latest["history"] = ch.get("history", [])[-40:]
+            latest["sync_ok"] = bool(latest.get("sync_ok", ch.get("last_sync_ok", False)))
+            latest["updated_at"] = int(latest.get("updated_at") or ch.get("last_sync_at") or 0)
         clan_summaries[cid] = latest
 
+    real_weekly_glory = sum(int(c.get("weekly_glory", 0) or 0) for c in clan_summaries.values())
+    real_weekly_gained = sum(int(c.get("weekly_gained", 0) or 0) for c in clan_summaries.values())
+    real_bots_glory = 0
+    enriched_accs = []
+    for a in accs:
+        ac = dict(a)
+        cid_a = str(ac.get("clan_id") or "")
+        uid_a = str(ac.get("uid") or "")
+        auid_a = str(ac.get("auth_uid") or "")
+        mg_map = (clan_hist.get(cid_a, {}) or {}).get("member_glory", {})
+        if not mg_map and cid_a in clan_summaries:
+            mg_map = clan_summaries[cid_a].get("member_glory", {}) or {}
+        if mg_map:
+            b_glory = int(mg_map.get(uid_a) or mg_map.get(auid_a) or 0)
+        else:
+            b_glory = int(ac.get("clan_glory") or 0)
+        ac["clan_glory"] = b_glory
+        real_bots_glory += b_glory
+        enriched_accs.append(ac)
+
     data = {
-        "accounts": accs,
+        "accounts": enriched_accs,
         "logs": bot_state.logs[-150:],
-        "total_accounts": len(accs),
+        "total_accounts": len(enriched_accs),
         "total_online": online,
         "total_matches": bot_state.total_matches,
         "total_matches_started": bot_state.matches_started,
         "total_active_matches": active_matches,
         "total_gained_exp": bot_state.total_exp_gained,
-        "total_glory": _load_glory(),
+        "total_glory": real_weekly_glory if real_weekly_glory > 0 else real_bots_glory,
+        "real_weekly_glory": real_weekly_glory,
+        "real_weekly_gained": real_weekly_gained,
+        "real_bots_glory": real_bots_glory,
         "uptime": uptime,
         "exp_per_hour": int(bot_state.total_exp_gained / uptime_h),
         "matches_per_hour": int(bot_state.matches_started / uptime_h),
@@ -5718,15 +5748,37 @@ async def api_teams(request):
         teams = [t for t in all_teams if str(t.get("owner_username","")) == str(s["username"])]
     hist = _load_clan_history()
     now = time.time()
-    enriched = []
+    first_sync_clans = set()
     stale_clans = set()
+    for t in teams:
+        cid = str(t.get("clan_id") or "")
+        reg = str(t.get("region") or "BD").upper()
+        if not cid:
+            continue
+        cached_c = _clan_info_cache.get(cid)
+        ch_rec_pre = hist.get(cid, {})
+        if not cached_c or not ch_rec_pre.get("last_sync_ok"):
+            first_sync_clans.add((cid, reg))
+        elif (now - cached_c.get("ts", 0)) >= _CLAN_CACHE_TTL:
+            stale_clans.add((cid, reg))
+
+    if first_sync_clans:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(fetch_clan_info_live(c, region=r) for c, r in first_sync_clans), return_exceptions=True),
+                timeout=5.0,
+            )
+            hist = _load_clan_history()
+            now = time.time()
+        except Exception:
+            pass
+
+    enriched = []
     for t in teams:
         t_copy = dict(t)
         cid = str(t.get("clan_id") or "")
         reg = str(t.get("region") or "BD").upper()
         cached_c = _clan_info_cache.get(cid)
-        if cid and (not cached_c or (now - cached_c.get("ts", 0)) >= _CLAN_CACHE_TTL):
-            stale_clans.add((cid, reg))
         c_data = dict((cached_c or {}).get("data") or hist.get(cid, {}).get("last_info") or {})
         ch_rec = hist.get(cid, {})
         member_glory_map = ch_rec.get("member_glory", {})
@@ -5748,6 +5800,7 @@ async def api_teams(request):
             am = int(live.get("active_matches", 0) or 0)
             mp = int(live.get("matches_played", live.get("matches", 0)) or 0)
             gx = int(live.get("gained_exp", 0) or 0)
+            in_guild = (gid in member_glory_map) or (auid in member_glory_map)
             mg = int(member_glory_map.get(gid) or member_glory_map.get(auid) or 0)
             img = int(init_member_glory_map.get(gid) or init_member_glory_map.get(auid) or 0)
             mg_gain = max(0, mg - img) if img > 0 else mg
@@ -5771,6 +5824,7 @@ async def api_teams(request):
                 "gained_exp": gx,
                 "clan_glory": mg,
                 "gained_glory": mg_gain,
+                "in_guild": in_guild,
                 "last_match_time": live.get("last_match_time") or "Ready",
             })
 
@@ -5780,8 +5834,9 @@ async def api_teams(request):
 
         cur_t = int(c_data.get("total_glory", 0) or 0)
         cur_w = int(c_data.get("weekly_glory", 0) or 0)
-        init_t = int(ch_rec.get("initial_total_glory", cur_t) or 0)
-        init_w = int(ch_rec.get("initial_weekly_glory", cur_w) or 0)
+        init_t = int(ch_rec.get("initial_total_glory") or cur_t or 0)
+        init_w = _resolve_weekly_baseline(ch_rec, cur_t, cur_w)
+        locked_w = bool(ch_rec.get("weekly_baseline_locked"))
         c_summary = {
             "clan_id": cid,
             "clan_name": c_data.get("clan_name") or f"Guild {cid}",
@@ -5795,15 +5850,22 @@ async def api_teams(request):
             "weekly_glory": cur_w,
             "initial_total_glory": init_t,
             "initial_weekly_glory": init_w,
-            "total_gained": max(0, cur_t - init_t),
-            "weekly_gained": max(0, cur_w - init_w),
+            "weekly_baseline_locked": locked_w,
+            "total_gained": max(0, cur_t - init_t) if init_t > 0 else 0,
+            "weekly_gained": max(0, cur_w - init_w) if (locked_w or init_w > 0 or (init_t > 0 and cur_t >= init_t)) else 0,
             "history": ch_rec.get("history", [])[-40:],
+            "sync_ok": bool(c_data.get("sync_ok", ch_rec.get("last_sync_ok", False))),
+            "updated_at": int(c_data.get("updated_at") or ch_rec.get("last_sync_at") or 0),
         }
 
+        squad_gid = str(t.get("group_id") or cid or "default")
+        matched_cnt = sum(1 for b in bots_live if b.get("in_guild"))
+        t_copy["group_id"] = squad_gid
         t_copy["clan_name"] = c_summary["clan_name"]
         t_copy["clan_info"] = c_summary
-        t_copy["group_glory"] = group_member_glory if group_member_glory > 0 else (total_exp_gained + matches_played * 40)
+        t_copy["group_glory"] = group_member_glory
         t_copy["group_glory_gained"] = group_member_gained
+        t_copy["guild_members_matched"] = matched_cnt
         t_copy["bots_live"] = bots_live
         t_copy["alive_bots"] = alive
         t_copy["active_matches"] = active_matches
@@ -5844,6 +5906,9 @@ async def api_team_delete(request):
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     d = json.load(f)
+                    _del_gid = str(d.get("group_id") or "")
+                    if _del_gid:
+                        _team_states.pop(_del_gid, None)
                     for a in d.get("accounts", []):
                         u = str(a.get("uid", ""))
                         aid = str(a.get("account_id", ""))
@@ -5934,8 +5999,189 @@ async def api_notices(request):
     })
 
 
+REGION_CLIENT_URLS = {
+    "IND": "https://clientbp.freefireind.in",
+    "BR": "https://client.us.freefiremobile.com",
+    "US": "https://client.us.freefiremobile.com",
+    "NA": "https://client.us.freefiremobile.com",
+    "SAC": "https://client.us.freefiremobile.com",
+}
+
+
+def _default_client_url(region: str = "BD") -> str:
+    return REGION_CLIENT_URLS.get(str(region or "BD").upper(), "https://clientbp.ppmainecoonghj.com")
+
+
+def _normalize_server_url(url: Optional[str], region: str = "BD") -> str:
+    reg = str(region or "BD").upper()
+    u = str(url or "").strip().rstrip("/")
+    if reg == "IND":
+        if not u or "client.ind.freefiremobile.com" in u or "ppmainecoonghj.com" in u:
+            return "https://clientbp.freefireind.in"
+    return u or _default_client_url(reg)
+
+
+_APP_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def _get_app_http_client() -> httpx.AsyncClient:
+    global _APP_HTTP_CLIENT
+    if _APP_HTTP_CLIENT is None:
+        lim = httpx.Limits(max_connections=60, max_keepalive_connections=20)
+        try:
+            tr = httpx.AsyncHTTPTransport(verify=False, local_address="0.0.0.0", retries=1)
+            _APP_HTTP_CLIENT = httpx.AsyncClient(timeout=8.0, verify=False, limits=lim, transport=tr)
+        except Exception:
+            _APP_HTTP_CLIENT = httpx.AsyncClient(timeout=8.0, verify=False, limits=lim)
+    return _APP_HTTP_CLIENT
+
+
+def _raw_fields_multi(buf: bytes) -> dict:
+    out: Dict[int, list] = {}
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag = 0
+        shift = 0
+        while pos < n:
+            b = buf[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+            if shift > 63:
+                return out
+        fn = tag >> 3
+        wt = tag & 7
+        if fn <= 0:
+            return out
+        if wt == 0:
+            val = 0
+            shift = 0
+            while pos < n:
+                b = buf[pos]
+                pos += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            out.setdefault(fn, []).append(("varint", val))
+        elif wt == 1:
+            if pos + 8 > n:
+                return out
+            pos += 8
+        elif wt == 2:
+            ln = 0
+            shift = 0
+            while pos < n:
+                b = buf[pos]
+                pos += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            if ln < 0 or pos + ln > n:
+                return out
+            out.setdefault(fn, []).append(("bytes", buf[pos:pos + ln]))
+            pos += ln
+        elif wt == 5:
+            if pos + 4 > n:
+                return out
+            pos += 4
+        else:
+            return out
+    return out
+
+
+def _extract_member_glory(raw_bytes: bytes) -> Dict[str, int]:
+    res: Dict[str, int] = {}
+    if not raw_bytes or len(raw_bytes) < 6:
+        return res
+    for off in (0, 64, 48, 32, 16):
+        if len(raw_bytes) <= off + 4:
+            continue
+        chunk = raw_bytes[off:]
+        try:
+            pb = infoClan_pb2.GuildInfoResponse()
+            pb.ParseFromString(chunk)
+            if pb.members:
+                for m in pb.members:
+                    muid = str(getattr(m.basicInfo, "uid", 0) or 0)
+                    if muid and muid != "0":
+                        res[muid] = int(getattr(m, "weeklyActivity", 0) or getattr(m, "contribution", 0) or getattr(m, "totalActivity", 0) or 0)
+                if res:
+                    return res
+        except Exception:
+            pass
+        try:
+            top = _raw_fields_multi(chunk)
+            for fn in (1, 2):
+                for wt, val in top.get(fn, []):
+                    if wt != "bytes":
+                        continue
+                    mf = _raw_fields_multi(val)
+                    bi_list = [v for t, v in mf.get(1, []) if t == "bytes"]
+                    if not bi_list:
+                        continue
+                    bi = _raw_fields_multi(bi_list[0])
+                    uid_vals = [v for t, v in bi.get(1, []) if t == "varint"]
+                    if not uid_vals:
+                        continue
+                    muid = str(uid_vals[0])
+                    if not muid or muid == "0":
+                        continue
+                    wk = 0
+                    for gfn in (10, 13, 11):
+                        gvals = [v for t, v in mf.get(gfn, []) if t == "varint"]
+                        if gvals and int(gvals[0]) > 0:
+                            wk = int(gvals[0])
+                            break
+                    res[muid] = wk
+            if res:
+                return res
+        except Exception:
+            pass
+    return res
+
+
+def _resolve_weekly_baseline(ch: dict, cur_t: int, cur_w: int) -> int:
+    """Resolve the initial weekly glory baseline for Started Glory / Was display."""
+    if ch.get("weekly_baseline_locked"):
+        init_w = int(ch.get("initial_weekly_glory") or 0)
+        if init_w > 0:
+            return init_w
+
+    init_w = ch.get("initial_weekly_glory")
+    if init_w is not None and int(init_w or 0) > 0:
+        return int(init_w)
+
+    init_t = int(ch.get("initial_total_glory") or 0)
+    if cur_w <= 0:
+        return 0
+
+    if cur_t > 0 and cur_t == cur_w and 0 < init_t <= cur_w:
+        return init_t
+
+    if init_t > 0 and cur_t >= init_t:
+        derived = cur_w - (cur_t - init_t)
+        if derived > 0:
+            return derived
+
+    nz = [int(p.get("weekly_glory") or 0) for p in (ch.get("history") or []) if int(p.get("weekly_glory") or 0) > 0]
+    if nz and nz[0] < cur_w:
+        return nz[0]
+
+    return 0
+
+
 _clan_info_cache: Dict[str, dict] = {}
-_CLAN_CACHE_TTL = 10.0
+_CLAN_CACHE_TTL = 8.0
+_clan_match_refresh_ts: Dict[str, float] = {}
+_CLAN_MATCH_REFRESH_COOLDOWN = 12.0
+_clan_history_memo: Optional[dict] = None
+_clan_history_memo_time: float = 0.0
+_CLAN_HISTORY_MEMO_TTL = 5.0
 
 
 async def _fast_refresh_clan_for_uid(uid: str):
@@ -5944,6 +6190,10 @@ async def _fast_refresh_clan_for_uid(uid: str):
         cid = str(acc.get("clan_id") or "")
         reg = str(acc.get("region") or "BD").upper()
         if cid and cid.isdigit():
+            now = time.time()
+            if now - _clan_match_refresh_ts.get(cid, 0.0) < _CLAN_MATCH_REFRESH_COOLDOWN:
+                return
+            _clan_match_refresh_ts[cid] = now
             await fetch_clan_info_live(cid, region=reg, force=True)
     except Exception:
         pass
@@ -5953,44 +6203,162 @@ bot_state.on_match_complete_cb = _fast_refresh_clan_for_uid
 
 
 def _load_clan_history() -> dict:
+    global _clan_history_memo, _clan_history_memo_time
+    now = time.time()
+    if _clan_history_memo is not None and (now - _clan_history_memo_time) < _CLAN_HISTORY_MEMO_TTL:
+        return _clan_history_memo
     if os.path.exists(CLAN_HISTORY_FILE):
         try:
             with open(CLAN_HISTORY_FILE, "r", encoding="utf-8") as f:
                 d = json.load(f)
-                return d if isinstance(d, dict) else {}
+                if isinstance(d, dict):
+                    _clan_history_memo = d
+                    _clan_history_memo_time = now
+                    return d
         except Exception:
             pass
     return {}
 
 
 def _save_clan_history(data: dict) -> None:
+    global _clan_history_memo, _clan_history_memo_time
+    _clan_history_memo = data
+    _clan_history_memo_time = time.time()
     try:
         tmp = CLAN_HISTORY_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+            json.dump(data, f, separators=(",", ":"))
         os.replace(tmp, CLAN_HISTORY_FILE)
     except Exception:
         pass
 
 
-def _pick_clan_auth(region: str = "BD") -> Tuple[str, str]:
+def _jwt_is_fresh(tok: str, server_time: Any = None, cached_at: Any = None) -> Tuple[bool, str]:
+    try:
+        parts = str(tok).split(".")
+        if len(parts) < 2:
+            return False, ""
+        p = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(p))
+        exp = float(claims.get("exp") or 0)
+        jreg = str(claims.get("lock_region") or claims.get("noti_region") or "").upper()
+        # Note: Windows host clock may differ from Garena server clock by days/weeks.
+        # Compute elapsed time relative to server_time/cached_at when available rather than comparing raw exp against local time.time().
+        try:
+            st = float(server_time or 0)
+            ca = float(cached_at or 0)
+            if exp and st > 0 and ca > 0:
+                est_server_now = st + max(0.0, time.time() - ca)
+                if exp < est_server_now + 15:
+                    return False, jreg
+        except Exception:
+            pass
+        return True, jreg
+    except Exception:
+        return True, ""
+
+
+def _pick_clan_auth_candidates(region: str = "BD") -> List[Tuple[str, str, int]]:
     reg = str(region or "BD").upper()
-    default_url = "https://client.ind.freefiremobile.com" if reg == "IND" else (
-        "https://client.us.freefiremobile.com" if reg in ("BR", "US", "NA") else "https://clientbp.ppmainecoonghj.com"
-    )
-    for src in (list(bot_state.account_credentials.values()), list(_load_token_cache().values())):
+    default_url = _default_client_url(reg)
+    raw_items = []
+    for prio, src in enumerate((
+        list(bot_state.account_credentials.values()),
+        list(bot_state.accounts.values()),
+        list(_load_token_cache().values()),
+    )):
         for item in src:
-            if not isinstance(item, dict):
-                continue
-            tok = item.get("token") or item.get("jwt_token")
+            if isinstance(item, dict):
+                tok = item.get("token") or item.get("jwt_token")
+                if tok:
+                    raw_items.append((
+                        prio,
+                        str(tok),
+                        str(item.get("region") or "").upper(),
+                        str(item.get("server_url") or ""),
+                        item.get("server_time"),
+                        item.get("cached_at") or item.get("updated_at"),
+                    ))
+    for t in load_all_team_files():
+        treg = str(t.get("region") or "").upper()
+        tcat = t.get("created_at")
+        for a in t.get("accounts", []):
+            tok = a.get("jwt_token") or a.get("token")
             if tok:
-                srv = item.get("server_url") or default_url
-                return str(tok), str(srv).rstrip("/")
-    for acc in bot_state.accounts.values():
-        tok = acc.get("token")
-        if tok:
-            return str(tok), default_url
-    return "", default_url
+                raw_items.append((
+                    3,
+                    str(tok),
+                    treg,
+                    str(a.get("server_url") or ""),
+                    a.get("server_time"),
+                    tcat,
+                ))
+
+    same_region = []
+    fallback = []
+    seen = set()
+    for prio, tok, ireg, isrv, st, ca in raw_items:
+        ok, jreg = _jwt_is_fresh(tok, server_time=st, cached_at=ca)
+        eff_reg = jreg or ireg or reg
+        eff_url = _normalize_server_url(isrv or _default_client_url(eff_reg), eff_reg)
+        key = (tok, eff_url)
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = (tok, _normalize_server_url(isrv or default_url, reg) if eff_reg == reg else eff_url, int(st) if st and str(st).isdigit() else 0)
+        if ok and eff_reg == reg:
+            same_region.append(entry)
+        elif eff_reg == reg:
+            fallback.append(entry)
+        elif ok:
+            fallback.append(entry)
+        else:
+            fallback.append(entry)
+    return same_region + fallback
+
+
+def _pick_clan_auth(region: str = "BD") -> Tuple[str, str]:
+    cands = _pick_clan_auth_candidates(region)
+    if cands:
+        return cands[0][0], cands[0][1]
+    return "", _default_client_url(region)
+
+
+def _extract_guild_main_info(raw_bytes: bytes, cid: str, default_region: str) -> Optional[Tuple[Dict[str, Any], Dict[str, int]]]:
+    if not raw_bytes or len(raw_bytes) < 10:
+        return None
+    for off in (0, 64, 48, 32, 16):
+        if len(raw_bytes) <= off + 6:
+            continue
+        chunk = raw_bytes[off:]
+        try:
+            resp_pb = infoClan_pb2.GuildInfoResponse()
+            resp_pb.ParseFromString(chunk)
+            gi = resp_pb.guildInfo
+            if gi and (gi.clanName or gi.clanId):
+                info = {
+                    "clan_id": str(gi.clanId or cid),
+                    "clan_name": str(gi.clanName or f"Guild {cid}"),
+                    "captain_uid": int(gi.captainUid or 0),
+                    "level": int(gi.clanLevel or 1),
+                    "capacity": int(gi.capacity or 55),
+                    "member_count": int(gi.memberNum or 0),
+                    "slogan": str(gi.slogan or gi.description or ""),
+                    "region": str(gi.region or default_region or "BD"),
+                    "honor_points": int(gi.honorPoints or 0),
+                    "total_glory": int(gi.totalActivity or 0),
+                    "weekly_glory": int(gi.weeklyActivity or 0),
+                    "next_reward_at": int(resp_pb.nextRewardAt or 0),
+                }
+                m_map: Dict[str, int] = {}
+                for m in getattr(resp_pb, "members", []) or []:
+                    muid = str(getattr(m.basicInfo, "uid", 0) or 0)
+                    if muid and muid != "0":
+                        m_map[muid] = int(getattr(m, "weeklyActivity", 0) or getattr(m, "contribution", 0) or getattr(m, "totalActivity", 0) or 0)
+                return info, m_map
+        except Exception:
+            pass
+    return None
 
 
 async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = False) -> dict:
@@ -6014,59 +6382,56 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
 
     info_res: Dict[str, Any] = {}
     member_glory_map: Dict[str, int] = {}
-    tok, base_url = _pick_clan_auth(region)
-    if tok:
+    sync_ok = False
+    cands = _pick_clan_auth_candidates(region)
+    if cands:
         try:
             req_msg = infoClan_pb2.GuildReq()
             req_msg.guildId = int(cid)
             req_msg.garena = 1
             payload = AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(req_msg.SerializeToString(), AES.block_size))
-            hdrs = {
-                "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-                "Accept": "*/*",
-                "Accept-Encoding": "deflate, gzip",
-                "Authorization": f"Bearer {tok}",
-                "Content-Type": "application/x-www-form-urlencoded",
-                "X-GA": "v1 1",
-                "X-GA-SV": str(int(now)),
-                "ReleaseVersion": "OB55",
-                "X-Unity-Version": "2018.4.12f1",
-                "Host": base_url.replace("https://", "").replace("http://", "").split("/")[0],
-            }
-            async with httpx.AsyncClient(timeout=8.0, verify=False) as hc:
-                r = await hc.post(f"{base_url}/GetClanMainPageInfo", headers=hdrs, content=payload)
-                if r.status_code == 200 and r.content and len(r.content) >= 10:
-                    resp_pb = infoClan_pb2.GuildInfoResponse()
-                    resp_pb.ParseFromString(r.content)
-                    gi = resp_pb.guildInfo
-                    if gi and (gi.clanName or gi.clanId):
-                        info_res = {
-                            "clan_id": str(gi.clanId or cid),
-                            "clan_name": str(gi.clanName or f"Guild {cid}"),
-                            "captain_uid": int(gi.captainUid or 0),
-                            "level": int(gi.clanLevel or 1),
-                            "capacity": int(gi.capacity or 55),
-                            "member_count": int(gi.memberNum or 0),
-                            "slogan": str(gi.slogan or gi.description or ""),
-                            "region": str(gi.region or region or "BD"),
-                            "honor_points": int(gi.honorPoints or 0),
-                            "total_glory": int(gi.totalActivity or 0),
-                            "weekly_glory": int(gi.weeklyActivity or 0),
-                            "next_reward_at": int(resp_pb.nextRewardAt or 0),
-                        }
-                try:
-                    rm = await hc.post(f"{base_url}/GetClanMembers", headers=hdrs, content=payload)
-                    if rm.status_code == 200 and rm.content and len(rm.content) >= 10:
-                        m_pb = infoClan_pb2.GuildInfoResponse()
-                        m_pb.ParseFromString(rm.content)
-                        for m in m_pb.members:
-                            muid = str(getattr(m.basicInfo, "uid", 0) or 0)
-                            if muid and muid != "0":
-                                member_glory_map[muid] = int(getattr(m, "weeklyActivity", 0) or getattr(m, "contribution", 0) or 0)
-                except Exception:
-                    pass
+            hc = _get_app_http_client()
+            if True:
+                for tok, base_url, srv_t in cands[:4]:
+                    hdrs = {
+                        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+                        "Accept": "*/*",
+                        "Accept-Encoding": "deflate, gzip",
+                        "Authorization": f"Bearer {tok}",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "X-GA": "v1 1",
+                        "X-GA-SV": str(srv_t if srv_t > 0 else int(now)),
+                        "ReleaseVersion": "OB55",
+                        "X-Unity-Version": "2018.4.12f1",
+                        "Host": base_url.replace("https://", "").replace("http://", "").split("/")[0],
+                    }
+                    try:
+                        r = await hc.post(f"{base_url}/GetClanMainPageInfo", headers=hdrs, content=payload)
+                        if r.status_code == 200 and r.content and len(r.content) >= 10:
+                            parsed = _extract_guild_main_info(r.content, cid, region)
+                            if parsed:
+                                info_res, m_map = parsed
+                                member_glory_map.update(m_map)
+                                sync_ok = True
+                        try:
+                            rm = await hc.post(f"{base_url}/GetClanMembers", headers=hdrs, content=payload)
+                            if rm.status_code == 200 and rm.content and len(rm.content) >= 6:
+                                extracted = _extract_member_glory(rm.content)
+                                if extracted:
+                                    member_glory_map.update(extracted)
+                                    sync_ok = True
+                        except Exception:
+                            pass
+                        if sync_ok:
+                            break
+                    except Exception:
+                        continue
         except Exception:
             pass
+
+    if sync_ok:
+        ch["last_sync_ok"] = True
+        ch["last_sync_at"] = int(now)
 
     if not info_res:
         info_res = dict(ch.get("last_info") or {})
@@ -6086,19 +6451,27 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
     cur_t = int(info_res.get("total_glory", 0) or 0)
     cur_w = int(info_res.get("weekly_glory", 0) or 0)
 
-    if ch.get("initial_total_glory") is None and cur_t > 0:
-        ch["initial_total_glory"] = cur_t
-    if ch.get("initial_weekly_glory") is None or (cur_w > 0 and cur_w < int(ch.get("initial_weekly_glory") or 0)):
-        ch["initial_weekly_glory"] = cur_w
+    if sync_ok and (cur_t > 0 or cur_w > 0):
+        if (not ch.get("initial_total_glory")) and cur_t > 0:
+            ch["initial_total_glory"] = cur_t
+        prev_init_w = int(ch.get("initial_weekly_glory") or 0)
+        if not ch.get("weekly_baseline_locked"):
+            resolved_w = _resolve_weekly_baseline(ch, cur_t, cur_w)
+            ch["initial_weekly_glory"] = resolved_w
+            ch["weekly_baseline_locked"] = True
+        elif cur_w > 0 and prev_init_w > 0 and cur_w < prev_init_w:
+            # Weekly glory rolled over (new week reset)
+            ch["initial_weekly_glory"] = cur_w
 
     init_t = int(ch.get("initial_total_glory") or 0)
-    init_w = int(ch.get("initial_weekly_glory") or 0)
-    total_gained = max(0, cur_t - init_t)
-    weekly_gained = max(0, cur_w - init_w)
+    init_w = _resolve_weekly_baseline(ch, cur_t, cur_w)
+    locked_w = bool(ch.get("weekly_baseline_locked"))
+    total_gained = max(0, cur_t - init_t) if init_t > 0 else 0
+    weekly_gained = max(0, cur_w - init_w) if (locked_w or init_w > 0 or (init_t > 0 and cur_t >= init_t)) else 0
 
     pts = list(ch.get("history") or [])
     last_pt = pts[-1] if pts else None
-    should_append = (
+    should_append = (sync_ok or cur_t > 0 or cur_w > 0) and (
         last_pt is None
         or (now - float(last_pt.get("t", 0))) >= 45
         or last_pt.get("weekly_glory") != cur_w
@@ -6116,7 +6489,9 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
         if len(pts) > 40:
             pts = pts[-40:]
     ch["history"] = pts
-    ch["last_info"] = info_res
+    prev_li = ch.get("last_info") or {}
+    if sync_ok or not prev_li or (cur_t > 0 or cur_w > 0):
+        ch["last_info"] = info_res
     if member_glory_map:
         ch["member_glory"] = member_glory_map
         init_mg = ch.setdefault("initial_member_glory", {})
@@ -6131,13 +6506,18 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
         **info_res,
         "initial_total_glory": init_t,
         "initial_weekly_glory": init_w,
+        "weekly_baseline_locked": locked_w,
         "total_gained": total_gained,
         "weekly_gained": weekly_gained,
         "history": pts,
         "member_glory": ch.get("member_glory", {}),
-        "updated_at": int(now),
+        "sync_ok": bool(sync_ok or ch.get("last_sync_ok", False)),
+        "updated_at": int(ch.get("last_sync_at") or 0),
     }
-    _clan_info_cache[cid] = {"ts": now, "data": out}
+    _clan_info_cache[cid] = {
+        "ts": now if sync_ok else (now - _CLAN_CACHE_TTL + 2.0),
+        "data": out,
+    }
     return out
 
 
