@@ -33,6 +33,23 @@ if sys.platform == "win32":
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+else:
+    # (from O3) raise open-file limit: every live match uses a UDP socket, so with
+    # 2+ guilds the default limit (1024) runs out and new matches silently fail.
+    try:
+        import resource
+        _soft_fd, _hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
+        _target_fd = min(65535, _hard_fd) if _hard_fd and _hard_fd > 0 else 65535
+        if _soft_fd < _target_fd:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (_target_fd, _hard_fd))
+    except Exception:
+        pass
+    # (from O3) faster event loop when uvloop is installed
+    try:
+        import uvloop
+        uvloop.install()
+    except Exception:
+        pass
 
 warnings.filterwarnings("ignore")
 try:
@@ -3439,11 +3456,12 @@ class BotState:
             "updated_at": time.time(),
         }
 
-    def update_status(self, uid, status, matches=0):
+    def update_status(self, uid, status, matches=None):
         key = self._resolve_uid(uid)
         if key in self.accounts:
             self.accounts[key]["status"] = status
-            self.accounts[key]["active_matches"] = matches
+            if matches is not None:
+                self.accounts[key]["active_matches"] = int(matches)
             self.accounts[key]["is_paused"] = (status == "PAUSED")
             self.accounts[key]["updated_at"] = time.time()
 
@@ -5909,12 +5927,17 @@ async def api_team_delete(request):
                     _del_gid = str(d.get("group_id") or "")
                     if _del_gid:
                         _team_states.pop(_del_gid, None)
+                        try: br_engine._team_states.pop(_del_gid, None)
+                        except Exception: pass
                     for a in d.get("accounts", []):
                         u = str(a.get("uid", ""))
                         aid = str(a.get("account_id", ""))
-                        for k in {u, aid, bot_state.auth_to_game_id.get(u)}:
+                        for k in {u, aid, bot_state.auth_to_game_id.get(u), bot_state.game_to_auth_id.get(aid)}:
                             if not k:
                                 continue
+                            # (from O3) stop this bot's live matches so a deleted guild stops using CPU/sockets
+                            try: br_engine.cancel_matches_for_uid(k)
+                            except Exception: pass
                             if k in bot_state.account_workers:
                                 bot_state.account_workers[k].cancel()
                                 bot_state.account_workers.pop(k, None)
@@ -6763,6 +6786,11 @@ async def main():
 
     print_success(f"RG BR Rank Glory Web Server Online → {_base}")
     _print_all_links()
+    try:
+        import resource as _rs
+        print_info(f"Open-file limit  : {_rs.getrlimit(_rs.RLIMIT_NOFILE)[0]}")
+    except Exception:
+        pass
 
     async def _reprint_links():
         # account noise can push the links out of view, so print them again later
