@@ -6744,7 +6744,7 @@ async def main():
     print_info(f"User Portal      : {_base}/")
     print_info(f"Guild Dashboard  : {_base}/dashboard")
     print_info(f"Live Console     : {_base}/index")
-    print_info(f"Admin Panel      : {_base}/admin-panel")
+    print_info(f"Admin Panel      : {_base}/admin-panel  (Username: admin | Password: {ADMIN_PASSWORD})")
 
     # Autoload active squad files
     existing_teams = load_all_team_files()
