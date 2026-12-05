@@ -6672,6 +6672,7 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_get("/index", serve_index)
     app.router.add_get("/admin-panel", serve_admin)
     app.router.add_get("/admin-panel/", serve_admin)
+    app.router.add_get("/admin", serve_admin)
 
     # Static assets
     if os.path.exists(ASSETS_DIR):
@@ -6738,13 +6739,37 @@ async def main():
     _pub = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
     if not _pub and os.environ.get("RAILWAY_PUBLIC_DOMAIN"):
         _pub = "https://" + os.environ["RAILWAY_PUBLIC_DOMAIN"].strip()
+    if not _pub and os.environ.get("RAILWAY_STATIC_URL"):
+        _su = os.environ["RAILWAY_STATIC_URL"].strip()
+        _pub = _su if _su.startswith("http") else "https://" + _su
     _base = (_pub or f"http://localhost:{WEB_PORT}").rstrip("/")
 
+    def _print_all_links():
+        # One single block so all 4 links + admin login always show together.
+        lines = [
+            "========== RG LINKS ==========",
+            f"1) User Portal     : {_base}/",
+            f"2) Guild Dashboard : {_base}/dashboard",
+            f"3) Live Console    : {_base}/index",
+            f"4) ADMIN PANEL     : {_base}/admin-panel",
+            f"   Admin Username  : admin",
+            f"   Admin Password  : {ADMIN_PASSWORD}",
+            "==============================",
+        ]
+        for _ln in lines:
+            print_info(_ln)
+            try: sys.stdout.flush()
+            except Exception: pass
+
     print_success(f"RG BR Rank Glory Web Server Online → {_base}")
-    print_info(f"User Portal      : {_base}/")
-    print_info(f"Guild Dashboard  : {_base}/dashboard")
-    print_info(f"Live Console     : {_base}/index")
-    print_info(f"Admin Panel      : {_base}/admin-panel  (Username: admin | Password: {ADMIN_PASSWORD})")
+    _print_all_links()
+
+    async def _reprint_links():
+        # account noise can push the links out of view, so print them again later
+        for _d in (20, 60):
+            await asyncio.sleep(_d)
+            _print_all_links()
+    asyncio.create_task(_reprint_links())
 
     # Autoload active squad files
     existing_teams = load_all_team_files()
