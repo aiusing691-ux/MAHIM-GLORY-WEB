@@ -3534,6 +3534,36 @@ class BotState:
 
 bot_state = BotState()
 
+
+def _forget_account_stats(keys):
+    """Remove deleted bots from the global counters (MATCHES DONE, /hr, EXP) so deleting a guild clears them."""
+    try:
+        seen = set()
+        for k in keys:
+            if not k:
+                continue
+            rec = bot_state.accounts.get(k)
+            if not rec or id(rec) in seen:
+                continue
+            seen.add(id(rec))
+            m = int(rec.get("matches", 0) or 0)
+            bot_state.total_matches = max(0, bot_state.total_matches - m)
+            bot_state.matches_started = max(0, bot_state.matches_started - m - int(rec.get("active_matches", 0) or 0))
+            bot_state.total_exp_gained = max(0, bot_state.total_exp_gained - int(rec.get("gained_exp", 0) or 0))
+    except Exception:
+        pass
+
+
+def _reset_stats_if_empty():
+    try:
+        if not bot_state.accounts:
+            bot_state.total_matches = 0
+            bot_state.matches_started = 0
+            bot_state.total_exp_gained = 0
+            bot_state.start_time = time.time()
+    except Exception:
+        pass
+
 # --- br_engine (inline embed) ---
 if 'br_engine' not in sys.modules:
     _mod_br_engine = _itypes.ModuleType('br_engine')
@@ -5545,12 +5575,14 @@ async def api_account_delete(request):
             if k in bot_state.account_workers:
                 bot_state.account_workers[k].cancel()
                 bot_state.account_workers.pop(k, None)
+            _forget_account_stats([k])
             bot_state.accounts.pop(k, None)
             cache_invalidate(k)
             try:
                 br_engine.cache_invalidate(k)
             except Exception:
                 pass
+        _reset_stats_if_empty()
         return aiohttp.web.json_response({"status": "ok"})
     except Exception as e:
         return aiohttp.web.json_response({"status": "error", "error": str(e)})
@@ -5941,10 +5973,16 @@ async def api_team_delete(request):
                             if k in bot_state.account_workers:
                                 bot_state.account_workers[k].cancel()
                                 bot_state.account_workers.pop(k, None)
+                            _forget_account_stats([k])
                             bot_state.accounts.pop(k, None)
                 os.remove(path)
             except Exception:
                 pass
+    _reset_stats_if_empty()
+    try:
+        _invalidate_teams_memo()
+    except Exception:
+        pass
     return aiohttp.web.json_response({"ok": True})
 
 

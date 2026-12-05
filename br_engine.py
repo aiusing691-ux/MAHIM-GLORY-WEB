@@ -159,6 +159,7 @@ PING_URL = 'https://loginbp.ppmainecoonghj.com/Ping'
 PING_REAL_IP = '103.109.214.211'
 FALLBACK_UID = ''
 FALLBACK_PASSWORD = ''
+MATCH_FOUND_GRACE = 8.0   # seconds a bot keeps listening for its own match packet after a squad-mate got one
 TEAM_MODE = True
 TEAM_SIZE = 4
 TEAM_BOTS = 4
@@ -3506,6 +3507,10 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                         if incomplete_since is None:
                             incomplete_since = time.time()
                         elif time.time() - incomplete_since >= 2.0:
+                            if time.time() - float(ts.get('match_found_at') or 0.0) < MATCH_FOUND_GRACE:
+                                # squad just got a match: teammates left on purpose, wait for our own packet
+                                await asyncio.sleep(0.3)
+                                continue
                             await _trigger_squad_restart(ts, f'Member dropped ({_tcnt}/{TEAM_SIZE}) -> auto-rebuilding team')
                             break
                         await asyncio.sleep(0.5)
@@ -3782,7 +3787,8 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                         recv_buf.extend(chunk)
                 while True:
                     if TEAM_MODE and int(ts.get('epoch', 0)) != my_epoch:
-                        raise ConnectionError('Squad cycle restart')
+                        if time.time() - float(ts.get('match_found_at') or 0.0) >= MATCH_FOUND_GRACE:
+                            raise ConnectionError('Squad cycle restart')
                     play_matches[:] = [m for m in play_matches if not m.done()]
                     active = await _get_match_count(uid_str)
                     if bot_state.is_paused(uid_str):
@@ -3895,6 +3901,7 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                             ts['searching'] = False
                             ts['search_started_at'] = None
                             ts['consecutive_search_timeouts'] = 0
+                            ts['match_found_at'] = time.time()
                         _search_started_at['t'] = None
                         for tk in (team_coord_task, member_trigger_task):
                             if tk and (not tk.done()):
