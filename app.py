@@ -583,13 +583,14 @@ def _invalidate_teams_memo():
     _teams_memo_time = 0.0
 
 
-def save_team_file(clan_id: str, region: str, accounts: list, group_id: Optional[str] = None) -> str:
+def save_team_file(clan_id: str, region: str, accounts: list, group_id: Optional[str] = None, owner_username: Optional[str] = None) -> str:
     gid = str(group_id).strip() if group_id else _next_unique_group_id(str(clan_id))
     path = os.path.join(TEAMS_DIR, f"group_{gid}.json")
     data = {
         "clan_id": str(clan_id),
         "region": str(region).upper(),
         "group_id": gid,
+        "owner_username": str(owner_username or ""),
         "created_at": time.time(),
         "accounts": accounts,
     }
@@ -2291,7 +2292,7 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
             }
             for a in accounts
         ]
-        gid = save_team_file(clan_id, region, team_accounts)
+        gid = save_team_file(clan_id, region, team_accounts, owner_username=owner_username)
         _prog(f"[TEAM SAVED] Created Group {gid} ({len(accounts)} bots)")
 
         # Pre-seed session cache with active tokens and real session keys (only when JWT exists)
@@ -2835,7 +2836,7 @@ async def api_teams(request):
     if s.get("is_admin"):
         teams = all_teams
     else:
-        teams = [t for t in all_teams if str(t.get("owner_username", "")) == str(s["username"])]
+        teams = [t for t in all_teams if str(t.get("owner_username", "")) in ("", str(s["username"]))]
     hist = _load_clan_history()
     now = time.time()
     first_sync_clans = set()
